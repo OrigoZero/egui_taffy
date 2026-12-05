@@ -153,11 +153,16 @@ impl<'a> TuiInitializer<'a> {
         );
 
         if self.allocated_rect.is_none() {
-            // Space was not allocated yet, allocate used space
-            let content = output.container.layout.scrollable_overflow_rect;
+            // Space was not allocated yet, allocate used space: the root's border box at the
+            // size taffy computed before rounding it, grown to hold content that overflows it.
+            // taffy measures the overflow from the scroll origin, the padding box's corner
+            // inside the border.
+            let layout = &output.container.layout;
+            let size = output.container.unrounded_size;
+            let content = layout.scrollable_overflow_rect;
             ui.allocate_space(egui::Vec2 {
-                x: content.right,
-                y: content.bottom,
+                x: size.width.max(layout.border.left + content.right),
+                y: size.height.max(layout.border.top + content.bottom),
             });
         }
         output.inner
@@ -331,6 +336,7 @@ impl Tui {
 
         let container = TaffyContainerUi {
             layout: *state.layout(node_id),
+            unrounded_size: state.taffy_tree.unrounded_layout(node_id).size,
             parent_rect: self.current_rect,
             first_frame,
             sticky,
@@ -710,6 +716,7 @@ impl Tui {
         TaffyContainerUi {
             parent_rect: root_rect,
             layout: *self.state.layout(current_node),
+            unrounded_size: self.state.taffy_tree.unrounded_layout(current_node).size,
             first_frame: false,
             sticky: egui::Vec2b::FALSE,
             last_scroll_offset: egui::Vec2::ZERO,
@@ -863,6 +870,8 @@ pub struct Context {
 #[derive(Clone, Debug)]
 pub struct TaffyContainerUi {
     layout: taffy::Layout,
+    /// The node's border-box size before taffy rounded the layout to whole pixels.
+    unrounded_size: taffy::Size<f32>,
     parent_rect: egui::Rect,
     last_scroll_offset: egui::Vec2,
     sticky: egui::Vec2b,
@@ -873,6 +882,7 @@ impl Default for TaffyContainerUi {
     fn default() -> Self {
         Self {
             layout: Default::default(),
+            unrounded_size: taffy::Size::ZERO,
             parent_rect: egui::Rect::ZERO,
             last_scroll_offset: Default::default(),
             sticky: Default::default(),
