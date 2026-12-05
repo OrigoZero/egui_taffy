@@ -28,6 +28,25 @@ pub mod virtual_tui;
 /// Custom background implementations to paint UI node backgrounds
 pub mod bg;
 
+/// Where a context keeps the [`egui::scroll_area::ScrollSource`] stated for it.
+fn scroll_source_id() -> egui::Id {
+    egui::Id::unique("egui_taffy::scroll_source")
+}
+
+/// State how the scroll areas of `overflow: scroll` nodes shown in `ctx` take
+/// input from now on (the wheel, the scroll bar, a drag of their content).
+/// Until an app states one they take [`egui::scroll_area::ScrollSource::default`].
+pub fn set_scroll_source(ctx: &egui::Context, source: egui::scroll_area::ScrollSource) {
+    ctx.data_mut(|data| data.insert_temp(scroll_source_id(), source));
+}
+
+/// How the scroll areas of `overflow: scroll` nodes shown in `ctx` take input:
+/// the source [`set_scroll_source`] stated last, else egui's default.
+pub fn scroll_source(ctx: &egui::Context) -> egui::scroll_area::ScrollSource {
+    ctx.data(|data| data.get_temp(scroll_source_id()))
+        .unwrap_or_default()
+}
+
 /// Helper function to initialize taffy layout
 pub fn tui(ui: &mut egui::Ui, id: impl Into<egui::Id>) -> TuiInitializer<'_> {
     TuiInitializer {
@@ -134,11 +153,16 @@ impl<'a> TuiInitializer<'a> {
         );
 
         if self.allocated_rect.is_none() {
-            // Space was not allocated yet, allocate used space
-            let content = output.container.layout.scrollable_overflow_rect;
+            // Space was not allocated yet, allocate used space: the root's border box at the
+            // size taffy computed before rounding it, grown to hold content that overflows it.
+            // taffy measures the overflow from the scroll origin, the padding box's corner
+            // inside the border.
+            let layout = &output.container.layout;
+            let size = output.container.unrounded_size;
+            let content = layout.scrollable_overflow_rect;
             ui.allocate_space(egui::Vec2 {
-                x: content.right,
-                y: content.bottom,
+                x: size.width.max(layout.border.left + content.right),
+                y: size.height.max(layout.border.top + content.bottom),
             });
         }
         output.inner
@@ -312,6 +336,7 @@ impl Tui {
 
         let container = TaffyContainerUi {
             layout: *state.layout(node_id),
+            unrounded_size: state.taffy_tree.unrounded_layout(node_id).size,
             parent_rect: self.current_rect,
             first_frame,
             sticky,
@@ -450,6 +475,7 @@ impl Tui {
                 let container_width = full_container_without_border.width();
                 let container_height = full_container_without_border.height();
                 let mut scroll = egui::ScrollArea::new(scroll_in_directions)
+                    .scroll_source(scroll_source(child_ui.ctx()))
                     .max_height(container_height)
                     .max_width(container_width);
 
@@ -690,6 +716,7 @@ impl Tui {
         TaffyContainerUi {
             parent_rect: root_rect,
             layout: *self.state.layout(current_node),
+            unrounded_size: self.state.taffy_tree.unrounded_layout(current_node).size,
             first_frame: false,
             sticky: egui::Vec2b::FALSE,
             last_scroll_offset: egui::Vec2::ZERO,
@@ -843,6 +870,8 @@ pub struct Context {
 #[derive(Clone, Debug)]
 pub struct TaffyContainerUi {
     layout: taffy::Layout,
+    /// The node's border-box size before taffy rounded the layout to whole pixels.
+    unrounded_size: taffy::Size<f32>,
     parent_rect: egui::Rect,
     last_scroll_offset: egui::Vec2,
     sticky: egui::Vec2b,
@@ -853,6 +882,7 @@ impl Default for TaffyContainerUi {
     fn default() -> Self {
         Self {
             layout: Default::default(),
+            unrounded_size: taffy::Size::ZERO,
             parent_rect: egui::Rect::ZERO,
             last_scroll_offset: Default::default(),
             sticky: Default::default(),
