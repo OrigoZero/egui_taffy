@@ -28,6 +28,25 @@ pub mod virtual_tui;
 /// Custom background implementations to paint UI node backgrounds
 pub mod bg;
 
+/// Where a context keeps the [`egui::scroll_area::ScrollSource`] stated for it.
+fn scroll_source_id() -> egui::Id {
+    egui::Id::unique("egui_taffy::scroll_source")
+}
+
+/// State how the scroll areas of `overflow: scroll` nodes shown in `ctx` take
+/// input from now on (the wheel, the scroll bar, a drag of their content).
+/// Until an app states one they take [`egui::scroll_area::ScrollSource::default`].
+pub fn set_scroll_source(ctx: &egui::Context, source: egui::scroll_area::ScrollSource) {
+    ctx.data_mut(|data| data.insert_temp(scroll_source_id(), source));
+}
+
+/// How the scroll areas of `overflow: scroll` nodes shown in `ctx` take input:
+/// the source [`set_scroll_source`] stated last, else egui's default.
+pub fn scroll_source(ctx: &egui::Context) -> egui::scroll_area::ScrollSource {
+    ctx.data(|data| data.get_temp(scroll_source_id()))
+        .unwrap_or_default()
+}
+
 /// Helper function to initialize taffy layout
 pub fn tui(ui: &mut egui::Ui, id: impl Into<egui::Id>) -> TuiInitializer<'_> {
     TuiInitializer {
@@ -450,6 +469,7 @@ impl Tui {
                 let container_width = full_container_without_border.width();
                 let container_height = full_container_without_border.height();
                 let mut scroll = egui::ScrollArea::new(scroll_in_directions)
+                    .scroll_source(scroll_source(child_ui.ctx()))
                     .max_height(container_height)
                     .max_width(container_width);
 
