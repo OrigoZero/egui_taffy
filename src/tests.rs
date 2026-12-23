@@ -234,6 +234,58 @@ fn a_change_that_moves_a_drawn_node_asks_for_one_pass_and_names_its_cause() {
 }
 
 #[test]
+fn a_root_nothing_is_drawn_at_grows_with_its_content_in_one_pass() {
+    // A root as wide as its content, holding a row of a stated width over a leaf.
+    let show = |ctx: &egui::Context, width: f32, drawn_root: bool| {
+        let items = [
+            Item::holding(1, false, vec![Item::leaf(2, vec2(10.0, 10.0))]).sized(width, 10.0),
+            Item::leaf(3, vec2(20.0, 10.0)),
+        ];
+        let mut drawn = Vec::new();
+        ctx.begin_pass(egui::RawInput::default());
+        let mut ui = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("host"),
+            egui::UiBuilder::new(),
+        );
+        let hugging = tui(&mut ui, root_id()).style(Style {
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::FLEX_START,
+            ..Default::default()
+        });
+        let hugging = if drawn_root {
+            hugging
+        } else {
+            hugging.undrawn_root()
+        };
+        hugging.show(|tui| {
+            for item in &items {
+                draw(tui, item, &mut drawn);
+            }
+        });
+        let taken = ui.min_rect().width();
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        (drawn, taken, output.platform_output.requested_discard())
+    };
+    for drawn_root in [true, false] {
+        let ctx = egui::Context::default();
+        show(&ctx, 100.0, drawn_root);
+        assert!(!show(&ctx, 100.0, drawn_root).2, "the tree settles");
+        for width in [160.0, 60.0] {
+            let (drawn, taken, asked) = show(&ctx, width, drawn_root);
+            assert_eq!(
+                asked, drawn_root,
+                "only a box something is drawn at is drawn again"
+            );
+            assert_eq!((rect_of(&drawn, 1).width(), taken), (width, width));
+            let (again, _, asked) = show(&ctx, width, drawn_root);
+            assert!(!asked && again == drawn, "the next pass draws the same");
+        }
+    }
+}
+
+#[test]
 fn a_node_added_is_drawn_on_the_next_pass() {
     let ctx = egui::Context::default();
     settle(&ctx, &bar(10.0, 20.0));

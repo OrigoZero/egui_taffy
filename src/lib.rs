@@ -69,6 +69,7 @@ pub fn tui(ui: &mut egui::Ui, id: impl Into<egui::Id>) -> TuiInitializer<'_> {
             width: None,
             height: None,
         },
+        root_drawn: true,
     }
 }
 
@@ -81,6 +82,7 @@ pub struct TuiInitializer<'a> {
     known_size: Size<Option<f32>>,
     style: taffy::Style,
     id: egui::Id,
+    root_drawn: bool,
 }
 
 impl<'a> TuiInitializer<'a> {
@@ -147,15 +149,28 @@ impl<'a> TuiInitializer<'a> {
         self
     }
 
+    /// The caller draws nothing at the root's own box: it paints no background there and reads
+    /// no size of it, so the root only places its children.
+    ///
+    /// A root as wide or as tall as its content takes another size whenever the content does,
+    /// after the walk has passed it. Such a pass stands when the children were all drawn where
+    /// the layout puts them; the space the root takes in the parent ui is the new size either
+    /// way.
+    pub fn undrawn_root(mut self) -> TuiInitializer<'a> {
+        self.root_drawn = false;
+        self
+    }
+
     /// Show tui
     pub fn show<T>(self, f: impl FnOnce(&mut Tui) -> T) -> T {
         let ui = self.ui;
-        let output = Tui::create(
+        let output = Tui::create_root(
             ui,
             self.id,
             ui.available_rect_before_wrap(),
             Some(self.available_space),
             self.style,
+            self.root_drawn,
             f,
         );
 
@@ -195,6 +210,7 @@ pub struct Tui {
     last_scroll_offset: egui::Vec2,
 
     root_rect: egui::Rect,
+    root_drawn: bool,
     available_space: Option<Size<AvailableSpace>>,
 
     state: ArcMutexGuard<RawMutex, TaffyState>,
@@ -219,6 +235,20 @@ impl Tui {
         root_rect: egui::Rect,
         available_space: Option<Size<AvailableSpace>>,
         style: Style,
+        f: impl FnOnce(&mut Tui) -> T,
+    ) -> TaffyReturn<T> {
+        Self::create_root(ui, id, root_rect, available_space, style, true, f)
+    }
+
+    /// [`Self::create`], stating whether the caller draws at the root's own box: see
+    /// [`TuiInitializer::undrawn_root`].
+    fn create_root<T>(
+        ui: &mut Ui,
+        id: egui::Id,
+        root_rect: egui::Rect,
+        available_space: Option<Size<AvailableSpace>>,
+        style: Style,
+        root_drawn: bool,
         f: impl FnOnce(&mut Tui) -> T,
     ) -> TaffyReturn<T> {
         let ui = ui.new_child(UiBuilder::new());
@@ -249,6 +279,7 @@ impl Tui {
             current_viewport_content: root_rect,
             taffy_container: Default::default(),
             root_rect,
+            root_drawn,
             available_space,
             current_id: id,
             last_scroll_offset: egui::Vec2::ZERO,
@@ -365,7 +396,7 @@ impl Tui {
             state.settle_ahead(self.root_rect.size(), self.available_space);
         }
         let layout = *state.layout(node_id);
-        if !first_frame {
+        if !first_frame && (self.root_drawn || !is_root) {
             state.drawn.push((node_id, layout));
         }
 
