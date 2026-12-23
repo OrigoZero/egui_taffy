@@ -16,6 +16,13 @@ use widgets::TaffySeparator;
 
 pub use taffy;
 
+/// What changed a layout on the pass that asked for another
+mod cause;
+pub use cause::{LayoutCause, LayoutChange, layout_causes};
+
+#[cfg(test)]
+mod tests;
+
 /// Widgets built combining multiple taffy nodes
 pub mod widgets;
 
@@ -248,6 +255,7 @@ impl Tui {
             state,
             interactive_container_inactive_style_cache: Default::default(),
         };
+        this.state.begin_pass();
 
         let res = this.tui().id(id).style(style).add(|state| {
             let resp = f(state);
@@ -278,7 +286,9 @@ impl Tui {
 
         let mut first_frame = false;
 
+        let is_root = self.current_node.is_none();
         let state: &mut TaffyState = &mut self.state;
+        let mut restyled = false;
 
         let node_id = match state.id_to_node_id.entry(id) {
             std::collections::hash_map::Entry::Occupied(mut occupied_entry) => {
@@ -290,13 +300,20 @@ impl Tui {
                 val.keep = true;
 
                 let node_id = val.node_id;
-                if state.taffy_tree.style(node_id).unwrap() != &style {
+                let last = state.taffy_tree.style(node_id).unwrap();
+                if last != &style {
+                    let change = LayoutChange::style(last, &style);
                     state.taffy_tree.set_style(node_id, style).unwrap();
+                    LayoutCause::note(&mut state.causes, id, change);
+                    restyled = true;
                 }
                 node_id
             }
             std::collections::hash_map::Entry::Vacant(vacant_entry) => {
                 first_frame = true;
+                // A node is measured on the pass that adds it and drawn on the next.
+                state.redraw = true;
+                LayoutCause::note(&mut state.causes, id, LayoutChange::Added);
                 let node_id = state.taffy_tree.new_leaf(style).unwrap();
                 vacant_entry.insert(NodeData {
                     node_id,
@@ -327,6 +344,12 @@ impl Tui {
 
                     // Add element to the end
                     state.taffy_tree.add_child(current_node, node_id).unwrap();
+
+                    // The nodes after this one are out of the tree until the walk reaches them.
+                    state.reordered = true;
+                    if !first_frame {
+                        LayoutCause::note(&mut state.causes, id, LayoutChange::Reordered);
+                    }
                 }
             } else {
                 // Add element to the end
@@ -334,8 +357,20 @@ impl Tui {
             }
         }
 
+        if is_root {
+            state.root = Some(node_id);
+        }
+        let resized = is_root && state.last_size != self.root_rect.size();
+        if (restyled || resized) && !first_frame {
+            state.settle_ahead(self.root_rect.size(), self.available_space);
+        }
+        let layout = *state.layout(node_id);
+        if !first_frame {
+            state.drawn.push((node_id, layout));
+        }
+
         let container = TaffyContainerUi {
-            layout: *state.layout(node_id),
+            layout,
             unrounded_size: state.taffy_tree.unrounded_layout(node_id).size,
             parent_rect: self.current_rect,
             first_frame,
@@ -601,8 +636,18 @@ impl Tui {
                 max_size,
                 infinite: resp.infinite,
             };
-            if tui.state.taffy_tree.get_node_context(nodeid) != Some(&new_content) {
-                tui.state
+            let id = tui.current_id;
+            let state: &mut TaffyState = &mut tui.state;
+            let last_content = state.taffy_tree.get_node_context(nodeid).copied();
+            if last_content != Some(new_content) {
+                if let Some(last) = last_content {
+                    let change = LayoutChange::Content {
+                        from: last.max_size,
+                        to: new_content.max_size,
+                    };
+                    LayoutCause::note(&mut state.causes, id, change);
+                }
+                state
                     .taffy_tree
                     .set_node_context(nodeid, Some(new_content))
                     .unwrap();
@@ -614,27 +659,28 @@ impl Tui {
         fg_bg.main
     }
 
-    /// Check if tui layout has changed, recalculate if necessary and trigger
-    /// request discard for egui to redraw the UI
+    /// Settle the layout the walk ends with, and ask egui to discard the pass when the walk
+    /// drew a node anywhere but where that layout puts it.
+    ///
+    /// The layout is computed when the walk left the tree changed. A pass whose every node was
+    /// drawn at the box the layout ends with is the picture another pass would draw, so it
+    /// stands; a node added on this pass is drawn on the next.
     #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn recalculate(&mut self) -> TaffyContainerUi {
         let root_rect = self.root_rect;
-        let available_space = self.available_space.unwrap_or(Size {
-            width: AvailableSpace::Definite(root_rect.width()),
-            height: AvailableSpace::Definite(root_rect.height()),
-        });
-
         let current_node = self.current_node.unwrap();
 
         // Remove all unused nodes
         let state = self.state.deref_mut();
-        state.id_to_node_id.retain(|_k, node_data| {
+        let causes = &mut state.causes;
+        state.id_to_node_id.retain(|id, node_data| {
             if node_data.keep {
                 node_data.keep = false;
                 return true;
             }
 
             // Remove unused node
+            LayoutCause::note(causes, *id, LayoutChange::Removed);
             let node_id = node_data.node_id;
             if let Some(parent) = state.taffy_tree.parent(node_id) {
                 state.taffy_tree.remove_child(parent, node_id).unwrap();
@@ -643,74 +689,14 @@ impl Tui {
             false
         });
 
-        let taffy = &mut state.taffy_tree;
-
-        if taffy.dirty(current_node).unwrap() || state.last_size != root_rect.size() {
-            // let ctx = self.ui.ctx();
-
-            state.last_size = root_rect.size();
-            taffy
-                .compute_layout_with_measure(
-                    current_node,
-                    available_space,
-                    |inputs, _id, context, style| {
-                        compute_leaf_layout(inputs, style, |_, _| 0.0, |_known_size, available_space| {
-                            let context = context.copied().unwrap_or(Context {
-                                min_size: egui::Vec2::ZERO,
-                                max_size: egui::Vec2::ZERO,
-                                infinite: egui::Vec2b::FALSE,
-                            });
-
-                            let Context {
-                                mut min_size,
-                                mut max_size,
-                                infinite,
-                            } = context;
-
-                            if min_size.any_nan() {
-                                min_size = egui::Vec2::ZERO;
-                            }
-                            if max_size.any_nan() {
-                                max_size = root_rect.size();
-                            }
-
-                            let max_size = egui::Vec2 {
-                                x: if infinite.x {
-                                    root_rect.width()
-                                } else {
-                                    max_size.x
-                                },
-                                y: if infinite.y {
-                                    root_rect.height()
-                                } else {
-                                    max_size.y
-                                },
-                            };
-
-                            let width = match available_space.width {
-                                AvailableSpace::Definite(num) => {
-                                    num.clamp(min_size.x, max_size.x.max(min_size.x))
-                                }
-                                AvailableSpace::MinContent => min_size.x,
-                                AvailableSpace::MaxContent => max_size.x,
-                            };
-                            let height = match available_space.height {
-                                AvailableSpace::Definite(num) => {
-                                    num.clamp(min_size.y, max_size.y.max(min_size.y))
-                                }
-                                AvailableSpace::MinContent => min_size.y,
-                                AvailableSpace::MaxContent => max_size.y,
-                            };
-
-                            Size { width, height }
-                        })
-                    },
-                )
-                .unwrap();
-            // taffy.print_tree(current_node);
-
-            log::trace!("Taffy recalculation done!");
+        if state.taffy_tree.dirty(current_node).unwrap() || state.last_size != root_rect.size() {
+            state.compute(root_rect.size(), self.available_space);
+            state.redraw |= state.drawn_moved();
+        }
+        if state.redraw {
             self.ui.ctx().request_discard("Taffy recalculation");
+        } else {
+            state.causes.clear();
         }
 
         TaffyContainerUi {
@@ -721,6 +707,12 @@ impl Tui {
             sticky: egui::Vec2b::FALSE,
             last_scroll_offset: egui::Vec2::ZERO,
         }
+    }
+
+    /// The id a node added now under `id` is known by: the one a [`LayoutCause`] names it with.
+    #[inline]
+    pub fn resolve_id(&self, id: &TuiId) -> egui::Id {
+        id.clone().resolve(self)
     }
 
     /// Access underlaying egui ui
@@ -1128,6 +1120,11 @@ impl<T> DerefMut for UiTree<T> {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+/// How many changes of one walk are each laid out where the walk meets them. A walk that meets
+/// more leaves the rest to the layout it ends with, which costs less than laying the tree out
+/// again for each of them.
+const SETTLES_AHEAD: usize = 32;
+
 /// Egui taffy layout state which stores calculated taffy node layout and hiarchy
 pub struct TaffyState {
     taffy_tree: UiTree<Context>,
@@ -1135,6 +1132,25 @@ pub struct TaffyState {
     id_to_node_id: HashMap<egui::Id, NodeData>,
 
     last_size: egui::Vec2,
+
+    /// The node the tree is laid out from, once a walk has added it.
+    root: Option<NodeId>,
+
+    /// The nodes the walk under way has drawn, each with the box it was drawn at.
+    drawn: Vec<(NodeId, Layout)>,
+
+    /// The walk under way drew something at a box the layout does not end with.
+    redraw: bool,
+
+    /// The walk under way moved a node among its siblings, which takes the nodes after it out
+    /// of the tree until the walk reaches them.
+    reordered: bool,
+
+    /// How many times the walk under way laid the tree out before going on.
+    settled_ahead: usize,
+
+    /// What changed the layout in the last walk that asked for another pass.
+    causes: Vec<LayoutCause>,
 }
 
 /// Stores information about node that was identified by egui::Id
@@ -1150,7 +1166,120 @@ impl TaffyState {
             taffy_tree: UiTree(TaffyTree::new()),
             last_size: egui::Vec2::ZERO,
             id_to_node_id: HashMap::default(),
+            root: None,
+            drawn: Vec::new(),
+            redraw: false,
+            reordered: false,
+            settled_ahead: 0,
+            causes: Vec::new(),
         }
+    }
+
+    /// A walk of the tree begins.
+    fn begin_pass(&mut self) {
+        self.drawn.clear();
+        self.redraw = false;
+        self.reordered = false;
+        self.settled_ahead = 0;
+        self.causes.clear();
+    }
+
+    /// Lay the tree out before the walk goes on, after a style in it (or the space it is given)
+    /// changed, so the node that changed and every node after it are drawn where the change puts
+    /// them. The contents are measured as the last walk of each measured them.
+    ///
+    /// The walk's pass stands when no node it had drawn moved. One that did is drawn again on the
+    /// next pass, which every later change of this walk waits for.
+    fn settle_ahead(&mut self, size: egui::Vec2, available_space: Option<Size<AvailableSpace>>) {
+        if self.redraw || self.reordered || self.settled_ahead == SETTLES_AHEAD {
+            return;
+        }
+        self.settled_ahead += 1;
+        self.compute(size, available_space);
+        if self.drawn_moved() {
+            self.redraw = true;
+        } else {
+            self.causes.clear();
+        }
+    }
+
+    /// Whether the layout puts a node the walk under way has drawn anywhere but where it was
+    /// drawn.
+    fn drawn_moved(&self) -> bool {
+        self.drawn.iter().any(|(node, drawn)| {
+            let mut now = *self.layout(*node);
+            let overflow = self.taffy_tree.style(*node).unwrap().overflow;
+            // How far a node's content reaches is read to draw it only where it scrolls.
+            if overflow.x != taffy::Overflow::Scroll && overflow.y != taffy::Overflow::Scroll {
+                now.scrollable_overflow_rect = drawn.scrollable_overflow_rect;
+            }
+            now != *drawn
+        })
+    }
+
+    /// Compute the layout of the whole tree in a root of `size`.
+    fn compute(&mut self, size: egui::Vec2, available_space: Option<Size<AvailableSpace>>) {
+        let Some(root) = self.root else {
+            return;
+        };
+        let available_space = available_space.unwrap_or(Size {
+            width: AvailableSpace::Definite(size.x),
+            height: AvailableSpace::Definite(size.y),
+        });
+
+        self.last_size = size;
+        self.taffy_tree
+            .compute_layout_with_measure(root, available_space, |inputs, _id, context, style| {
+                compute_leaf_layout(
+                    inputs,
+                    style,
+                    |_, _| 0.0,
+                    |_known_size, available_space| {
+                        let context = context.copied().unwrap_or(Context {
+                            min_size: egui::Vec2::ZERO,
+                            max_size: egui::Vec2::ZERO,
+                            infinite: egui::Vec2b::FALSE,
+                        });
+
+                        let Context {
+                            mut min_size,
+                            mut max_size,
+                            infinite,
+                        } = context;
+
+                        if min_size.any_nan() {
+                            min_size = egui::Vec2::ZERO;
+                        }
+                        if max_size.any_nan() {
+                            max_size = size;
+                        }
+
+                        let max_size = egui::Vec2 {
+                            x: if infinite.x { size.x } else { max_size.x },
+                            y: if infinite.y { size.y } else { max_size.y },
+                        };
+
+                        let width = match available_space.width {
+                            AvailableSpace::Definite(num) => {
+                                num.clamp(min_size.x, max_size.x.max(min_size.x))
+                            }
+                            AvailableSpace::MinContent => min_size.x,
+                            AvailableSpace::MaxContent => max_size.x,
+                        };
+                        let height = match available_space.height {
+                            AvailableSpace::Definite(num) => {
+                                num.clamp(min_size.y, max_size.y.max(min_size.y))
+                            }
+                            AvailableSpace::MinContent => min_size.y,
+                            AvailableSpace::MaxContent => max_size.y,
+                        };
+
+                        Size { width, height }
+                    },
+                )
+            })
+            .unwrap();
+        log::trace!("Taffy recalculation done!");
     }
 
     #[inline]
@@ -1162,6 +1291,12 @@ impl TaffyState {
     #[inline]
     pub fn taffy_tree(&self) -> &TaffyTree<Context> {
         &self.taffy_tree
+    }
+
+    /// What changed the layout in the last walk that asked for another pass.
+    #[inline]
+    pub(crate) fn causes(&self) -> &[LayoutCause] {
+        &self.causes
     }
 
     /// Mapping to retrieve nodes based on [`egui::Id`]
@@ -1442,7 +1577,11 @@ pub trait TuiBuilderLogic<'r>: AsTuiBuilder<'r> + Sized {
             // How to correctly fill space between elements?
             let rect = container.full_container().expand(1.);
 
-            let _response = ui.interact(rect, ui.scope_id().with("bg"), egui::Sense::click_and_drag());
+            let _response = ui.interact(
+                rect,
+                ui.scope_id().with("bg"),
+                egui::Sense::click_and_drag(),
+            );
             // Background is not transparent to events
 
             let visuals = ui.style().visuals.noninteractive();
@@ -1463,7 +1602,11 @@ pub trait TuiBuilderLogic<'r>: AsTuiBuilder<'r> + Sized {
         fn background(ui: &mut egui::Ui, container: &TaffyContainerUi) {
             let rect = container.full_container();
 
-            let _response = ui.interact(rect, ui.scope_id().with("bg"), egui::Sense::click_and_drag());
+            let _response = ui.interact(
+                rect,
+                ui.scope_id().with("bg"),
+                egui::Sense::click_and_drag(),
+            );
             // Background is not transparent to events
 
             let visuals = ui.style().visuals.noninteractive();
