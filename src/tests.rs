@@ -3,7 +3,9 @@
 use egui::{Rect, Vec2, vec2};
 use taffy::prelude::*;
 
-use crate::{LayoutChange, TuiBuilderLogic, TuiContainerResponse, layout_causes, tid, tui};
+use crate::{
+    ContentWidths, LayoutChange, TuiBuilderLogic, TuiContainerResponse, layout_causes, tid, tui,
+};
 
 /// One box of a test tree: a container of others, or a leaf with a content.
 #[derive(Clone, Debug, PartialEq)]
@@ -393,4 +395,69 @@ fn a_pass_that_stands_is_the_picture_a_new_tree_draws() {
             assert_eq!(drawn, fresh, "seed {seed}, step {step}: {items:?}");
         }
     }
+}
+
+/// A pass that shows a column of two leaves in a box of `width`, the first of them text that
+/// reads on one line `text` wide and wraps down to 10, answering the widths its content asks for
+/// and whether it asked for another pass.
+fn measured_column(ctx: &egui::Context, width: f32, text: f32) -> (ContentWidths, bool) {
+    let mut widths = ContentWidths::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let hugging = Style {
+            flex_direction: FlexDirection::Column,
+            padding: taffy::Rect::length(4.0_f32),
+            ..Default::default()
+        };
+        let filling = Style {
+            size: Size {
+                width: length(width),
+                height: auto(),
+            },
+            ..hugging.clone()
+        };
+        let ((), asked) = tui(ui, egui::Id::unique("measured"))
+            .reserve_width(width)
+            .style(filling)
+            .show_measured(hugging, |tui| {
+                for (name, min, max) in [(1_u32, 10.0, text), (2, 30.0, 30.0)] {
+                    tui.id(tid(name)).ui_manual(|_, _| TuiContainerResponse {
+                        inner: (),
+                        min_size: vec2(min, 10.0),
+                        intrinsic_size: None,
+                        max_size: vec2(max, 10.0),
+                        infinite: egui::Vec2b::FALSE,
+                    });
+                }
+            });
+        widths = asked;
+    });
+    output.textures_delta.clear();
+    (widths, output.platform_output.requested_discard())
+}
+
+/// The widths a root's content asks for are the content's in every box the root stands in, on the
+/// very pass that changes the content, and asking for them costs no pass of its own.
+#[test]
+fn a_root_answers_the_widths_its_content_asks_for_in_any_box() {
+    let ctx = egui::Context::default();
+    let asks = |max_content: f32| ContentWidths {
+        max_content,
+        min_content: 38.0,
+    };
+    assert_eq!(
+        measured_column(&ctx, 0.0, 200.0).0,
+        asks(208.0),
+        "the pass that adds the nodes"
+    );
+    for width in [0.0, 60.0, 208.0, 900.0] {
+        measured_column(&ctx, width, 200.0);
+        let (widths, again) = measured_column(&ctx, width, 200.0);
+        assert_eq!(widths, asks(208.0), "in a box {width} wide");
+        assert!(!again, "a box {width} wide that nothing changed in stands");
+    }
+    assert_eq!(
+        measured_column(&ctx, 900.0, 50.0).0,
+        asks(58.0),
+        "the pass that narrows the text"
+    );
 }
