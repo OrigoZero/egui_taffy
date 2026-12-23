@@ -1,0 +1,344 @@
+//! A pass stands when every node it drew is where the layout it ends with puts it.
+
+use egui::{Rect, Vec2, vec2};
+use taffy::prelude::*;
+
+use crate::{LayoutChange, TuiBuilderLogic, TuiContainerResponse, layout_causes, tid, tui};
+
+/// One box of a test tree: a container of others, or a leaf with a content.
+#[derive(Clone, Debug, PartialEq)]
+struct Item {
+    name: u32,
+    width: Option<f32>,
+    height: Option<f32>,
+    column: bool,
+    content: Vec2,
+    children: Vec<Item>,
+}
+
+impl Item {
+    fn leaf(name: u32, content: Vec2) -> Self {
+        Self {
+            name,
+            width: None,
+            height: None,
+            column: false,
+            content,
+            children: Vec::new(),
+        }
+    }
+
+    fn holding(name: u32, column: bool, children: Vec<Item>) -> Self {
+        Self {
+            name,
+            width: None,
+            height: None,
+            column,
+            content: Vec2::ZERO,
+            children,
+        }
+    }
+
+    fn sized(mut self, width: f32, height: f32) -> Self {
+        self.width = Some(width);
+        self.height = Some(height);
+        self
+    }
+
+    fn style(&self) -> Style {
+        let side = |side: Option<f32>| side.map_or(Dimension::AUTO, length);
+        Style {
+            flex_direction: if self.column {
+                FlexDirection::Column
+            } else {
+                FlexDirection::Row
+            },
+            align_items: AlignItems::FLEX_START,
+            size: Size {
+                width: side(self.width),
+                height: side(self.height),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        }
+    }
+}
+
+type Drawn = Vec<(u32, Rect)>;
+
+/// The id of the node that draws the item `name`, stored by the pass that adds it.
+fn node_of(ctx: &egui::Context, name: u32) -> egui::Id {
+    ctx.data(|data| data.get_temp(egui::Id::unique(("node", name))))
+        .expect("drawn")
+}
+
+fn draw(tui: &mut crate::Tui, item: &Item, drawn: &mut Drawn) {
+    let node = tui.resolve_id(&tid(item.name));
+    tui.egui_ctx()
+        .data_mut(|data| data.insert_temp(egui::Id::unique(("node", item.name)), node));
+    let builder = tui.id(tid(item.name)).style(item.style());
+    if item.children.is_empty() {
+        builder.ui_manual(|_ui, container| {
+            drawn.push((item.name, container.full_container()));
+            TuiContainerResponse {
+                inner: (),
+                min_size: item.content,
+                intrinsic_size: None,
+                max_size: item.content,
+                infinite: egui::Vec2b::FALSE,
+            }
+        });
+    } else {
+        builder.add(|tui| {
+            drawn.push((item.name, tui.taffy_container().full_container()));
+            for child in &item.children {
+                draw(tui, child, drawn);
+            }
+        });
+    }
+}
+
+fn root_id() -> egui::Id {
+    egui::Id::unique("tested tui")
+}
+
+/// One pass over `items` in a column: the box each was drawn at, and whether the pass asked for
+/// another.
+fn pass(ctx: &egui::Context, items: &[Item]) -> (Drawn, bool) {
+    let mut drawn = Vec::new();
+    ctx.begin_pass(egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+        ..Default::default()
+    });
+    let mut ui = egui::Ui::new(
+        ctx.clone(),
+        egui::Id::unique("host"),
+        egui::UiBuilder::new(),
+    );
+    let column = Style {
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::FLEX_START,
+        ..Default::default()
+    };
+    tui(&mut ui, root_id())
+        .reserve_available_width()
+        .style(column)
+        .show(|tui| {
+            for item in items {
+                draw(tui, item, &mut drawn);
+            }
+        });
+    let mut output = ctx.end_pass();
+    output.textures_delta.clear();
+    let asked = output.platform_output.requested_discard();
+    (drawn, asked)
+}
+
+/// Run passes until one stands: the boxes it drew and how many it took.
+fn settle(ctx: &egui::Context, items: &[Item]) -> (Drawn, usize) {
+    for passes in 1..=8 {
+        let (drawn, asked) = pass(ctx, items);
+        if !asked {
+            return (drawn, passes);
+        }
+    }
+    panic!("the layout never settled: {items:?}");
+}
+
+fn rect_of(drawn: &Drawn, name: u32) -> Rect {
+    drawn
+        .iter()
+        .find(|(drawn, _)| *drawn == name)
+        .map(|(_, rect)| *rect)
+        .expect("drawn")
+}
+
+/// A track of a fixed size around a fill `width` wide, between two labels.
+fn bar(width: f32, value: f32) -> Vec<Item> {
+    vec![
+        Item::leaf(1, vec2(40.0, 10.0)),
+        Item::holding(2, false, vec![Item::leaf(3, Vec2::ZERO).sized(width, 6.0)])
+            .sized(128.0, 6.0),
+        Item::holding(4, false, vec![Item::leaf(5, vec2(value, 10.0))]).sized(100.0, 10.0),
+        Item::leaf(6, vec2(30.0, 10.0)),
+    ]
+}
+
+#[test]
+fn a_size_that_moves_nothing_drawn_before_it_settles_in_its_own_pass() {
+    let ctx = egui::Context::default();
+    settle(&ctx, &bar(10.0, 20.0));
+    for width in [60.0, 12.5, 128.0] {
+        let (drawn, asked) = pass(&ctx, &bar(width, 20.0));
+        assert!(
+            !asked,
+            "a fill {width} wide in a fixed track is drawn at its width in one pass"
+        );
+        assert_eq!(rect_of(&drawn, 3).width(), width.round());
+        let (again, asked) = pass(&ctx, &bar(width, 20.0));
+        assert!(
+            !asked && again == drawn,
+            "the next pass draws the same picture"
+        );
+    }
+}
+
+#[test]
+fn a_content_that_moves_no_box_asks_for_no_pass() {
+    let ctx = egui::Context::default();
+    settle(&ctx, &bar(10.0, 20.0));
+    // The leaf that holds the content keeps its box when the leaf states one.
+    let stated = |value: f32| {
+        vec![
+            Item::leaf(1, vec2(value, 10.0)).sized(100.0, 10.0),
+            Item::leaf(2, vec2(5.0, 5.0)),
+        ]
+    };
+    settle(&ctx, &stated(20.0));
+    let (_, asked) = pass(&ctx, &stated(35.0));
+    assert!(
+        !asked,
+        "a content measuring another size in a box of a stated size moves nothing"
+    );
+}
+
+#[test]
+fn a_change_that_moves_a_drawn_node_asks_for_one_pass_and_names_its_cause() {
+    let ctx = egui::Context::default();
+    settle(&ctx, &bar(10.0, 20.0));
+    let (_, asked) = pass(&ctx, &bar(10.0, 33.0));
+    assert!(
+        asked,
+        "the leaf was drawn at the width its old content took"
+    );
+    let causes = layout_causes(&ctx, root_id());
+    assert_eq!(causes.len(), 1, "{causes:?}");
+    assert_eq!(causes[0].change.to_string(), "content width 20 to 33");
+    assert_eq!(causes[0].node, node_of(&ctx, 5));
+    let (drawn, asked) = pass(&ctx, &bar(10.0, 33.0));
+    assert!(!asked && rect_of(&drawn, 5).width() == 33.0);
+    assert!(
+        layout_causes(&ctx, root_id()).is_empty(),
+        "a pass that stands has no cause"
+    );
+
+    // A track that grows moves the row after it, which is drawn after it, and the root around it.
+    let mut taller = bar(10.0, 33.0);
+    taller[1] = taller[1].clone().sized(128.0, 20.0);
+    let (_, asked) = pass(&ctx, &taller);
+    assert!(asked, "the root was drawn before the row in it grew");
+    assert_eq!(
+        layout_causes(&ctx, root_id())[0].change,
+        LayoutChange::Style(vec!["height"])
+    );
+}
+
+#[test]
+fn a_node_added_is_drawn_on_the_next_pass() {
+    let ctx = egui::Context::default();
+    settle(&ctx, &bar(10.0, 20.0));
+    let mut more = bar(10.0, 20.0);
+    more.push(Item::leaf(9, vec2(10.0, 10.0)));
+    let (_, asked) = pass(&ctx, &more);
+    assert!(asked);
+    assert!(
+        layout_causes(&ctx, root_id())
+            .iter()
+            .any(|cause| cause.change == LayoutChange::Added)
+    );
+}
+
+/// A small deterministic generator (xorshift).
+struct Draws(u64);
+
+impl Draws {
+    fn next(&mut self, below: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % u64::from(below)) as u32
+    }
+}
+
+fn edit(items: &mut Vec<Item>, draws: &mut Draws, names: &mut u32) {
+    let at = draws.next(items.len() as u32) as usize;
+    match draws.next(8) {
+        0 => {
+            *names += 1;
+            items.insert(at, Item::leaf(*names, vec2(draws.next(40) as f32, 10.0)));
+        }
+        1 if items.len() > 1 => {
+            items.remove(at);
+        }
+        2 => {
+            let to = draws.next(items.len() as u32) as usize;
+            items.swap(at, to);
+        }
+        3 => items[at].width = Some(draws.next(90) as f32),
+        4 => items[at].height = Some(draws.next(30) as f32),
+        5 => items[at].width = None,
+        6 => items[at].content = vec2(draws.next(60) as f32, draws.next(20) as f32),
+        _ if !items[at].children.is_empty() => edit(&mut items[at].children, draws, names),
+        _ => {}
+    }
+}
+
+/// Every change of a walk that states more of them than are each laid out ahead is drawn where
+/// it belongs once the passes end.
+#[test]
+fn a_walk_of_many_changes_settles() {
+    let ctx = egui::Context::default();
+    let rows = |width: f32| -> Vec<Item> {
+        (0..100_u32)
+            .map(|row| {
+                let fill = Item::leaf(1000 + row, Vec2::ZERO).sized(width + (row % 7) as f32, 4.0);
+                Item::holding(row + 1, false, vec![fill]).sized(128.0, 5.0)
+            })
+            .collect()
+    };
+    settle(&ctx, &rows(10.0));
+    let (drawn, passes) = settle(&ctx, &rows(50.0));
+    assert_eq!(passes, 2);
+    let (fresh, _) = settle(&egui::Context::default(), &rows(50.0));
+    assert_eq!(drawn, fresh);
+}
+
+/// However a tree is edited, the pass that stands draws every node where a tree built from
+/// nothing draws it.
+#[test]
+fn a_pass_that_stands_is_the_picture_a_new_tree_draws() {
+    for seed in 1..=60_u64 {
+        let mut draws = Draws(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut names = 100;
+        let mut items = vec![
+            Item::holding(
+                1,
+                false,
+                vec![
+                    Item::leaf(2, vec2(20.0, 10.0)),
+                    Item::leaf(3, vec2(9.0, 12.0)),
+                ],
+            ),
+            Item::holding(
+                4,
+                true,
+                vec![
+                    Item::leaf(5, vec2(20.0, 10.0)),
+                    Item::leaf(6, vec2(9.0, 12.0)),
+                ],
+            )
+            .sized(60.0, 40.0),
+            Item::leaf(7, vec2(30.0, 10.0)),
+        ];
+        let ctx = egui::Context::default();
+        settle(&ctx, &items);
+        for step in 0..12 {
+            for _ in 0..=draws.next(3) {
+                edit(&mut items, &mut draws, &mut names);
+            }
+            let (drawn, _) = settle(&ctx, &items);
+            let (fresh, _) = settle(&egui::Context::default(), &items);
+            assert_eq!(drawn, fresh, "seed {seed}, step {step}: {items:?}");
+        }
+    }
+}
