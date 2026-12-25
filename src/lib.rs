@@ -163,7 +163,7 @@ impl<'a> TuiInitializer<'a> {
 
     /// Show tui
     pub fn show<T>(self, f: impl FnOnce(&mut Tui) -> T) -> T {
-        self.show_root(None, f).inner
+        self.show_root(Measure::default(), f).inner
     }
 
     /// Show tui, and answer the widths its content asks for: the ones a root of the style
@@ -180,15 +180,34 @@ impl<'a> TuiInitializer<'a> {
         measured_as: taffy::Style,
         f: impl FnOnce(&mut Tui) -> T,
     ) -> (T, ContentWidths) {
-        let output = self.show_root(Some(measured_as), f);
-        (output.inner, output.content_widths.unwrap_or_default())
+        let measure = Measure {
+            widths_as: Some(measured_as),
+            height_as: None,
+        };
+        let (inner, content) = self.show_measuring(measure, f);
+        (inner, content.widths.unwrap_or_default())
     }
 
-    fn show_root<T>(
+    /// Show tui, and answer what `measure` asks about its content, with the space the root took.
+    ///
+    /// A root as tall as the box it was given reads the box back as its height, as
+    /// [`Self::show_measured`] says of a width. State in [`Measure::height_as`] the style the
+    /// root has where its content decides its height.
+    pub fn show_measuring<T>(
         self,
-        measured_as: Option<taffy::Style>,
+        measure: Measure,
         f: impl FnOnce(&mut Tui) -> T,
-    ) -> TaffyReturn<T> {
+    ) -> (T, ContentSize) {
+        let output = self.show_root(measure, f);
+        let content = ContentSize {
+            taken: space_taken(&output.container.layout, output.container.unrounded_size),
+            widths: output.content_widths,
+            height: output.content_height,
+        };
+        (output.inner, content)
+    }
+
+    fn show_root<T>(self, measure: Measure, f: impl FnOnce(&mut Tui) -> T) -> TaffyReturn<T> {
         let ui = self.ui;
         let output = Tui::create_root(
             ui,
@@ -197,36 +216,62 @@ impl<'a> TuiInitializer<'a> {
             Some(self.available_space),
             RootStyle {
                 laid_out: self.style,
-                measured_as,
+                measure,
                 drawn: self.root_drawn,
             },
             f,
         );
 
         if self.allocated_rect.is_none() {
-            // Space was not allocated yet, allocate used space: the root's border box at the
-            // size taffy computed before rounding it, grown to hold content that overflows it.
-            // taffy measures the overflow from the scroll origin, the padding box's corner
-            // inside the border.
-            let layout = &output.container.layout;
-            let size = output.container.unrounded_size;
-            let content = layout.scrollable_overflow_rect;
-            ui.allocate_space(egui::Vec2 {
-                x: size.width.max(layout.border.left + content.right),
-                y: size.height.max(layout.border.top + content.bottom),
-            });
+            // Space was not allocated yet, allocate used space.
+            ui.allocate_space(space_taken(
+                &output.container.layout,
+                output.container.unrounded_size,
+            ));
         }
         output
     }
+}
+
+/// The space a root of `layout` takes: its border box at `size`, the size taffy computed before
+/// rounding it, grown to hold content that overflows it. taffy measures the overflow from the
+/// scroll origin, the padding box's corner inside the border.
+fn space_taken(layout: &Layout, size: Size<f32>) -> egui::Vec2 {
+    let content = layout.scrollable_overflow_rect;
+    egui::Vec2 {
+        x: size.width.max(layout.border.left + content.right),
+        y: size.height.max(layout.border.top + content.bottom),
+    }
+}
+
+/// What a root is asked about its content: see [`TuiInitializer::show_measuring`].
+#[derive(Debug, Clone, Default)]
+pub struct Measure {
+    /// The style of a root whose content decides its width: the widths are asked for in it.
+    pub widths_as: Option<taffy::Style>,
+    /// The style of a root whose content decides its height: the height is asked for in it, in
+    /// the width the root is given.
+    pub height_as: Option<taffy::Style>,
+}
+
+/// What the content of a root asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ContentSize {
+    /// The space the root took in the parent ui.
+    pub taken: egui::Vec2,
+    /// The widths, when [`Measure::widths_as`] asked for them.
+    pub widths: Option<ContentWidths>,
+    /// The space the root takes along y where its content decides its height and is given no
+    /// more than it needs, when [`Measure::height_as`] asked for it.
+    pub height: Option<f32>,
 }
 
 /// How a root is laid out, and what else is asked of it.
 struct RootStyle {
     /// The style the root is laid out in.
     laid_out: taffy::Style,
-    /// The style the widths of the root's content are measured in, when they are asked for: see
-    /// [`TuiInitializer::show_measured`].
-    measured_as: Option<taffy::Style>,
+    /// What is measured of the root's content.
+    measure: Measure,
     /// Whether the caller draws at the root's own box: see [`TuiInitializer::undrawn_root`].
     drawn: bool,
 }
@@ -288,7 +333,7 @@ impl Tui {
     ) -> TaffyReturn<T> {
         let root = RootStyle {
             laid_out: style,
-            measured_as: None,
+            measure: Measure::default(),
             drawn: true,
         };
         Self::create_root(ui, id, root_rect, available_space, root, f)
@@ -342,11 +387,12 @@ impl Tui {
 
         let res = this.tui().id(id).style(root.laid_out).add(|state| {
             let resp = f(state);
-            let (container, content_widths) = state.recalculate(root.measured_as);
+            let (container, content_widths, content_height) = state.recalculate(root.measure);
             TaffyReturn {
                 inner: resp,
                 container,
                 content_widths,
+                content_height,
             }
         });
 
@@ -750,13 +796,12 @@ impl Tui {
     /// drawn at the box the layout ends with is the picture another pass would draw, so it
     /// stands; a node added on this pass is drawn on the next.
     ///
-    /// Answers the widths the content asks for too, when `measured_as` states the style to
-    /// measure them in.
+    /// Answers the widths and the height the content asks for too, where `measure` asks for them.
     #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn recalculate(
         &mut self,
-        measured_as: Option<Style>,
-    ) -> (TaffyContainerUi, Option<ContentWidths>) {
+        measure: Measure,
+    ) -> (TaffyContainerUi, Option<ContentWidths>, Option<f32>) {
         let root_rect = self.root_rect;
         let current_node = self.current_node.unwrap();
 
@@ -780,9 +825,19 @@ impl Tui {
         });
 
         if state.taffy_tree.dirty(current_node).unwrap() {
-            state.taffy_tree.measured = None;
+            state.taffy_tree.forget_measured();
         }
-        let content_widths = measured_as.map(|style| state.content_widths(current_node, style));
+        let content_widths = measure
+            .widths_as
+            .map(|style| state.content_widths(current_node, style));
+        let width = self
+            .available_space
+            .map_or(AvailableSpace::Definite(root_rect.width()), |space| {
+                space.width
+            });
+        let content_height = measure
+            .height_as
+            .map(|style| state.content_height(current_node, style, width));
         if state.taffy_tree.dirty(current_node).unwrap() || state.last_size != root_rect.size() {
             state.compute(root_rect.size(), self.available_space);
             state.redraw |= state.drawn_moved();
@@ -801,7 +856,7 @@ impl Tui {
             sticky: egui::Vec2b::FALSE,
             last_scroll_offset: egui::Vec2::ZERO,
         };
-        (container, content_widths)
+        (container, content_widths, content_height)
     }
 
     /// The id a node added now under `id` is known by: the one a [`LayoutCause`] names it with.
@@ -944,6 +999,9 @@ pub struct TaffyReturn<T> {
     /// The widths the content asks for, when the root was shown with
     /// [`TuiInitializer::show_measured`]
     pub content_widths: Option<ContentWidths>,
+    /// The height the content asks for, when the root was asked for it: see
+    /// [`TuiInitializer::show_measuring`]
+    pub content_height: Option<f32>,
 }
 
 /// Sizing context retrieved from Tui layout leaf nodes (egui widgets or child egui::Ui)
@@ -1199,6 +1257,16 @@ pub(crate) struct UiTree<T> {
     /// The widths the root's content asks for, with the style they were measured in, for as long
     /// as the tree they were measured over stands.
     measured: Option<(Style, ContentWidths)>,
+    /// The height the root's content asks for, the same way, with the width it was asked for in.
+    measured_height: Option<(Style, AvailableSpace, f32)>,
+}
+
+impl<T> UiTree<T> {
+    /// The tree changed: what was measured over it is measured again when it is next asked for.
+    fn forget_measured(&mut self) {
+        self.measured = None;
+        self.measured_height = None;
+    }
 }
 
 #[expect(unsafe_code, reason = "TaffyTree is safe as long as calc is not used")]
@@ -1270,6 +1338,7 @@ impl TaffyState {
             taffy_tree: UiTree {
                 tree: TaffyTree::new(),
                 measured: None,
+                measured_height: None,
             },
             last_size: egui::Vec2::ZERO,
             id_to_node_id: HashMap::default(),
@@ -1302,7 +1371,7 @@ impl TaffyState {
             return;
         }
         self.settled_ahead += 1;
-        self.taffy_tree.measured = None;
+        self.taffy_tree.forget_measured();
         self.compute(size, available_space);
         if self.drawn_moved() {
             self.redraw = true;
@@ -1356,6 +1425,33 @@ impl TaffyState {
         self.taffy_tree.set_style(root, laid_out).unwrap();
         self.taffy_tree.measured = Some((measured_as, widths));
         widths
+    }
+
+    /// The space `root` takes along y in the style `measured_as`, in a box `width` wide that
+    /// gives it no more height than its content needs.
+    ///
+    /// Measuring leaves the root to be laid out again, as [`Self::content_widths`] does.
+    fn content_height(&mut self, root: NodeId, measured_as: Style, width: AvailableSpace) -> f32 {
+        if let Some((style, space, height)) = &self.taffy_tree.measured_height
+            && *style == measured_as
+            && *space == width
+        {
+            return *height;
+        }
+        let laid_out = self.taffy_tree.style(root).unwrap().clone();
+        self.taffy_tree
+            .set_style(root, measured_as.clone())
+            .unwrap();
+        let available_space = Size {
+            width,
+            height: AvailableSpace::MinContent,
+        };
+        self.lay_out(root, egui::Vec2::ZERO, available_space);
+        let size = self.taffy_tree.unrounded_layout(root).size;
+        let height = space_taken(self.layout(root), size).y;
+        self.taffy_tree.set_style(root, laid_out).unwrap();
+        self.taffy_tree.measured_height = Some((measured_as, width, height));
+        height
     }
 
     /// Compute the layout of the whole tree in a root of `size`.

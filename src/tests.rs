@@ -4,7 +4,8 @@ use egui::{Rect, Vec2, vec2};
 use taffy::prelude::*;
 
 use crate::{
-    ContentWidths, LayoutChange, TuiBuilderLogic, TuiContainerResponse, layout_causes, tid, tui,
+    ContentSize, ContentWidths, LayoutChange, Measure, TuiBuilderLogic, TuiContainerResponse,
+    layout_causes, tid, tui,
 };
 
 /// One box of a test tree: a container of others, or a leaf with a content.
@@ -459,5 +460,81 @@ fn a_root_answers_the_widths_its_content_asks_for_in_any_box() {
         measured_column(&ctx, 900.0, 50.0).0,
         asks(58.0),
         "the pass that narrows the text"
+    );
+}
+
+/// A pass that shows a column as tall as its box of `height`, holding a leaf of `content` points
+/// and a leaf that takes the room left and needs 20, answering what the column asks for and
+/// whether the pass asked for another.
+fn filling_column(ctx: &egui::Context, height: f32, content: f32) -> (ContentSize, bool) {
+    let mut asked = ContentSize::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let hugging = Style {
+            flex_direction: FlexDirection::Column,
+            padding: taffy::Rect::length(4.0_f32),
+            size: Size {
+                width: length(100.0_f32),
+                height: auto(),
+            },
+            ..Default::default()
+        };
+        let mut filling = hugging.clone();
+        filling.size.height = length(height);
+        let measure = Measure {
+            widths_as: None,
+            height_as: Some(hugging),
+        };
+        ((), asked) = tui(ui, egui::Id::unique("filling"))
+            .reserve_width(100.0)
+            .reserve_height(height)
+            .style(filling)
+            .show_measuring(measure, |tui| {
+                for (name, grow, least, most) in
+                    [(1_u32, 0.0, content, content), (2, 1.0, 20.0, height)]
+                {
+                    tui.id(tid(name))
+                        .mut_style(|style| {
+                            style.flex_grow = grow;
+                            style.flex_shrink = 0.0;
+                        })
+                        .ui_manual(|_, _| TuiContainerResponse {
+                            inner: (),
+                            min_size: vec2(10.0, least),
+                            intrinsic_size: None,
+                            max_size: vec2(10.0, most.max(least)),
+                            infinite: egui::Vec2b::FALSE,
+                        });
+                }
+            });
+    });
+    output.textures_delta.clear();
+    (asked, output.platform_output.requested_discard())
+}
+
+/// The height a root's content asks for is the content's in every box the root fills, on the very
+/// pass that changes the content, and asking for it costs no pass of its own.
+#[test]
+fn a_root_answers_the_height_its_content_asks_for_in_any_box() {
+    let ctx = egui::Context::default();
+    assert_eq!(
+        filling_column(&ctx, 0.0, 50.0).0.height,
+        Some(78.0),
+        "the pass that adds the nodes"
+    );
+    for height in [0.0, 60.0, 78.0, 900.0, 78.0] {
+        filling_column(&ctx, height, 50.0);
+        let (asked, again) = filling_column(&ctx, height, 50.0);
+        assert_eq!(asked.height, Some(78.0), "in a box {height} tall");
+        assert_eq!(asked.widths, None, "the widths are not asked for");
+        assert!(
+            asked.taken.y >= height,
+            "the root fills a box {height} tall"
+        );
+        assert!(!again, "a box {height} tall that nothing changed in stands");
+    }
+    assert_eq!(
+        filling_column(&ctx, 900.0, 30.0).0.height,
+        Some(58.0),
+        "the pass that shortens the content"
     );
 }
